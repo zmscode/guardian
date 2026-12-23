@@ -5,8 +5,9 @@
 //! What this says is checked before anything counts:
 //!
 //! - A mutant whose switch doesn't compile is taken out, and the rest are built again, up to
-//!   `ROUNDS_MAX` times. It is built by itself afterwards, where it may compile; an error that
-//!   no mutant can be blamed for leaves them all to that.
+//!   `ROUNDS_MAX` times. It is built by itself afterwards, where it may compile. An error that
+//!   no mutant can be blamed for is shown, and takes out the mutants of the file it is in, or of
+//!   the package when that file has none.
 //! - Each test runs alone, in a process of its own (`--exact`), first with no mutant chosen.
 //!   Those that `.config/nextest.toml` keeps apart are kept apart here too ([`limits`]).
 //!   One that fails then is set aside, and named; it can't judge a mutant here, so a mutant
@@ -31,7 +32,7 @@ use crate::languages::rust::mutants;
 use crate::mutate::{Outcome, Recorder, Target, Verdict, remove_directory, run_timed};
 use crate::progress;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -78,6 +79,17 @@ struct Listed {
     binary: usize,
     name: String,
     need: Need,
+}
+
+/// An error of the compiler's.
+struct CompileError {
+    /// The package that was being compiled.
+    package: String,
+    /// Where it is, by file from the workspace's root and byte. None when it is in no file, as
+    /// when a program can't be linked.
+    places: Vec<(PathBuf, usize)>,
+    /// As the compiler prints it.
+    shown: String,
 }
 
 /// A test binary of the combined build.
@@ -134,9 +146,12 @@ pub(super) fn run(
 /// The command that builds each package's tests without running them, telling what it built
 /// and what didn't compile. None when one of them can't: a project's own command that isn't
 /// `cargo test`, or that passes arguments to the tests.
-fn build_commands(engine: &Engine<'_>, tests: &BTreeMap<&str, Tests>) -> Option<Vec<Vec<String>>> {
-    let mut builds = Vec::with_capacity(tests.len());
-    for package in tests.values() {
+fn build_commands<'a>(
+    engine: &Engine<'_>,
+    tests: &BTreeMap<&'a str, Tests>,
+) -> Option<BTreeMap<&'a str, Vec<String>>> {
+    let mut builds = BTreeMap::new();
+    for (&name, package) in tests {
         let mut build = if let Some(build) = &package.build {
             build.clone()
         } else {
@@ -153,12 +168,12 @@ fn build_commands(engine: &Engine<'_>, tests: &BTreeMap<&str, Tests>) -> Option<
             build
         };
         build.push("--message-format=json".to_owned());
-        builds.push(build);
+        builds.insert(name, build);
     }
     assert_eq!(builds.len(), tests.len());
     assert!(
         builds
-            .iter()
+            .values()
             .all(|build| build.iter().any(|argument| argument == "--no-run"))
     );
     assert!(!engine.packages.is_empty(), "each target has a package");
@@ -210,7 +225,11 @@ struct Build<'a> {
 impl Build<'_> {
     /// Builds with every active mutant, taking out those that don't compile, and returns the
     /// test binaries. None when it can't be made to compile.
-    fn compile(&self, builds: &[Vec<String>], active: &mut Vec<Active>) -> Option<Vec<Binary>> {
+    fn compile(
+        &self,
+        builds: &BTreeMap<&str, Vec<String>>,
+        active: &mut Vec<Active>,
+    ) -> Option<Vec<Binary>> {
         assert!(!builds.is_empty(), "a package's tests are built");
         let roots = self.roots(active)?;
         for round in 1..=ROUNDS_MAX {
@@ -220,23 +239,22 @@ impl Build<'_> {
             );
             progress::phase(&name, 0.0);
             let expanded = self.write(active, &roots)?;
-            let (binaries, errors) = self.build_once(builds);
+            let (binaries, errors) = self.build_once(builds, active);
             if errors.is_empty() {
                 return binaries;
             }
-            let blamed: BTreeSet<u32> = errors
-                .iter()
+            let places = errors.iter().flat_map(|error| &error.places);
+            let mut left_out: BTreeSet<u32> = places
                 .filter_map(|(file, at)| expanded.get(file)?.blame(*at))
                 .collect();
-            if blamed.is_empty() {
-                eprintln!(
-                    "guardian: the combined build doesn't compile, and no mutant is to blame; \
-                     mutants are built one by one"
-                );
+            if left_out.is_empty() {
+                left_out = self.around(&errors, active);
+            }
+            if left_out.is_empty() {
                 return None;
             }
-            active.retain(|entry| !blamed.contains(&entry.number));
-            assert!(active.iter().all(|entry| !blamed.contains(&entry.number)));
+            active.retain(|entry| !left_out.contains(&entry.number));
+            assert!(active.iter().all(|entry| !left_out.contains(&entry.number)));
             if active.is_empty() {
                 return None;
             }
@@ -245,20 +263,68 @@ impl Build<'_> {
         None
     }
 
-    /// Each crate root that could hold an active mutant's file, from the workspace's root: the
-    /// roots of the packages with mutants. None when one is `no_std`, which has no `std` for the
-    /// switch to read the environment with.
-    fn roots(&self, active: &[Active]) -> Option<BTreeSet<PathBuf>> {
+    /// The mutants to leave out for errors that none of them can be blamed for: those in the
+    /// files with the errors, or in the packages when those files have none. Says so, with the
+    /// first error. Every other mutant stays in the build.
+    fn around(&self, errors: &[CompileError], active: &[Active]) -> BTreeSet<u32> {
+        assert!(!errors.is_empty(), "only a build that fails leaves any out");
+        let engine = self.engine;
+        let places = errors.iter().flat_map(|error| &error.places);
+        let files: BTreeSet<PathBuf> = places.map(|(file, _)| file.clone()).collect();
+        let packages: BTreeSet<&str> = errors.iter().map(|error| &*error.package).collect();
+        let mut names = BTreeSet::new();
+        let mut left_out = BTreeSet::new();
+        for entry in active {
+            let path = &self.targets[entry.file].path;
+            if files.contains(&engine.inner.join(path)) {
+                names.insert(path.as_str());
+                left_out.insert(entry.number);
+            }
+        }
+        if left_out.is_empty() {
+            for entry in active {
+                let package = engine.packages[entry.file].as_str();
+                if packages.contains(package) {
+                    names.insert(package);
+                    left_out.insert(entry.number);
+                }
+            }
+        }
+        assert_eq!(names.is_empty(), left_out.is_empty());
+        let names: Vec<&str> = names.into_iter().collect();
+        let which = if names.is_empty() {
+            "all mutants".to_owned()
+        } else {
+            format!("{} mutant(s) in {}", left_out.len(), names.join(", "))
+        };
+        eprintln!(
+            "guardian: the combined build doesn't compile, and no mutant is to blame; {which} \
+             will be built one by one. The first error:\n{}",
+            errors[0].shown.trim_end()
+        );
+        left_out
+    }
+
+    /// The packages with active mutants.
+    fn packages_of(&self, active: &[Active]) -> BTreeSet<&str> {
+        assert!(active.iter().all(|entry| entry.file < self.targets.len()));
+        let packages = active
+            .iter()
+            .map(|entry| &*self.engine.packages[entry.file]);
+        packages.collect()
+    }
+
+    /// Each crate root that could hold an active mutant's file, from the workspace's root, with
+    /// its package: the roots of the packages with mutants. None when one is `no_std`, which has
+    /// no `std` for the switch to read the environment with.
+    fn roots(&self, active: &[Active]) -> Option<BTreeMap<PathBuf, String>> {
         assert!(
             !active.is_empty(),
             "only a build with mutants needs the switch"
         );
         let engine = self.engine;
-        let packages: BTreeSet<&str> = active
-            .iter()
-            .map(|entry| engine.packages[entry.file].as_str())
-            .collect();
-        let mut roots = BTreeSet::new();
+        let packages = self.packages_of(active);
+        let mut roots = BTreeMap::new();
         for package in engine
             .workspace
             .packages
@@ -285,19 +351,20 @@ impl Build<'_> {
                     );
                     return None;
                 }
-                roots.insert(relative);
+                roots.insert(relative, package.name.clone());
             }
         }
-        assert!(roots.iter().all(|root| root.is_relative()));
+        assert!(roots.keys().all(|root| root.is_relative()));
         Some(roots)
     }
 
-    /// Writes each file with its active mutants, and the switch at each crate root. Returns
-    /// each expanded file by its path from the workspace's root.
+    /// Writes each file with its active mutants, and the switch at each crate root of a package
+    /// that still has any; the other roots are as in the project. Returns each expanded file by
+    /// its path from the workspace's root.
     fn write(
         &self,
         active: &[Active],
-        roots: &BTreeSet<PathBuf>,
+        roots: &BTreeMap<PathBuf, String>,
     ) -> Option<BTreeMap<PathBuf, Expanded>> {
         // Mutants keep their numbers when others are taken out, so the last is the highest.
         let highest = active.iter().map(|entry| entry.number).max().unwrap_or(0);
@@ -319,12 +386,16 @@ impl Build<'_> {
             written.insert(path.clone(), with_switches.text.clone());
             expanded.insert(path, with_switches);
         }
-        for root in roots {
-            let text = match written.remove(root) {
+        let packages = self.packages_of(active);
+        for (root, package) in roots {
+            let mut text = match written.remove(root) {
                 Some(text) => text,
                 None => std::fs::read_to_string(self.engine.workspace.root.join(root)).ok()?,
             };
-            written.insert(root.clone(), text + &combine::module(highest));
+            if packages.contains(package.as_str()) {
+                text.push_str(&combine::module(highest));
+            }
+            written.insert(root.clone(), text);
         }
         for (path, text) in &written {
             let place = self.copy.join(path);
@@ -337,15 +408,23 @@ impl Build<'_> {
         Some(expanded)
     }
 
-    /// Builds each package's tests once. Returns the test binaries, or the places of the
-    /// errors, by file from the workspace's root and byte.
-    fn build_once(&self, builds: &[Vec<String>]) -> (Option<Vec<Binary>>, Vec<(PathBuf, usize)>) {
+    /// Builds the tests of each package with active mutants once. Returns the test binaries, or
+    /// the errors.
+    fn build_once(
+        &self,
+        builds: &BTreeMap<&str, Vec<String>>,
+        active: &[Active],
+    ) -> (Option<Vec<Binary>>, Vec<CompileError>) {
         assert!(!builds.is_empty(), "a package's tests are built");
         let engine = self.engine;
         let target = crate::languages::copy_cache(LANGUAGE, self.copy);
         let mut binaries = Vec::new();
         let mut errors = Vec::new();
-        for build in builds {
+        let packages = self.packages_of(active);
+        let builds = builds
+            .iter()
+            .filter(|(package, _)| packages.contains(*package));
+        for (_, build) in builds {
             let mut command = engine.command(self.copy, &target, build);
             if engine.configured.is_some() {
                 command.envs(crate::languages::copy_environment(LANGUAGE, self.copy));
@@ -650,12 +729,12 @@ fn listed_by(command: &mut Command) -> Result<String, String> {
     Err(said.trim().to_owned())
 }
 
-/// Reads one line of cargo's JSON messages: a test binary it built, or where an error is.
+/// Reads one line of cargo's JSON messages: a test binary it built, or an error.
 fn read_message(
     line: &str,
     copy: &Path,
     binaries: &mut Vec<Binary>,
-    errors: &mut Vec<(PathBuf, usize)>,
+    errors: &mut Vec<CompileError>,
 ) {
     assert!(
         copy.is_absolute(),
@@ -687,14 +766,21 @@ fn read_message(
             let primary = spans
                 .iter()
                 .filter(|span| span["is_primary"].as_bool() == Some(true));
+            let mut places = Vec::new();
             for span in primary {
-                let file = Path::new(span["file_name"].as_str().unwrap_or_default());
-                let file = crate::read::inside(file, copy).to_path_buf();
+                let file = named_file(span["file_name"].as_str().unwrap_or_default(), copy);
                 let at = span["byte_start"]
                     .as_u64()
                     .and_then(|at| usize::try_from(at).ok());
-                errors.extend(at.map(|at| (file.clone(), at)));
+                places.extend(at.map(|at| (file, at)));
             }
+            let package = value["package_id"].as_str().unwrap_or_default();
+            let shown = value["message"]["rendered"].as_str().unwrap_or_default();
+            errors.push(CompileError {
+                package: package_name(package).to_owned(),
+                places,
+                shown: shown.to_owned(),
+            });
         }
         Some(_) | None => {}
     }
@@ -703,6 +789,21 @@ fn read_message(
             .iter()
             .all(|binary| !binary.path.as_os_str().is_empty())
     );
+}
+
+/// The file that the compiler names, from the copy's root. After `#[path = "../b.rs"]` the name
+/// still has the `..` in it: that is looked up on the disk, as the folder before it can be a
+/// link.
+fn named_file(name: &str, copy: &Path) -> PathBuf {
+    let named = Path::new(name);
+    let mut parts = named.components();
+    if parts.any(|part| part == Component::ParentDir)
+        && let (Ok(file), Ok(root)) = (copy.join(named).canonicalize(), copy.canonicalize())
+    {
+        assert!(file.is_absolute(), "a file that is there has a full path");
+        return crate::read::inside(&file, &root).to_path_buf();
+    }
+    crate::read::inside(named, copy).to_path_buf()
 }
 
 /// The package's name in a package id: `path+file:///…/app#name@0.1.0`, or `…/app#0.1.0`
@@ -779,8 +880,8 @@ mod tests {
             "target": { "name": "app" },
         });
         let error = serde_json::json!({
-            "reason": "compiler-message",
-            "message": { "level": "error", "spans": [
+            "reason": "compiler-message", "package_id": "path+file:///c#app@0.1.0",
+            "message": { "level": "error", "rendered": "error: no\n", "spans": [
                 { "is_primary": true, "file_name": "src/lib.rs", "byte_start": 40 },
                 { "is_primary": false, "file_name": "src/lib.rs", "byte_start": 9 },
             ] },
@@ -793,7 +894,25 @@ mod tests {
         }
         assert_eq!(binaries.len(), 1);
         assert_eq!(binaries[0].package, "app");
-        assert_eq!(errors, [(PathBuf::from("src/lib.rs"), 40)]);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].places, [(PathBuf::from("src/lib.rs"), 40)]);
+        assert_eq!(errors[0].package, "app");
+        assert_eq!(errors[0].shown, "error: no\n");
+    }
+
+    /// A module that `#[path]` finds beside its parent's folder is named with a `..`, and is
+    /// still the file that was written; a file that isn't there keeps its name.
+    #[test]
+    fn a_file_named_through_its_parent_is_found() {
+        let dir = crate::testing::TempDir::new("combined-path");
+        dir.write("src/a/mod.rs", "");
+        dir.write("src/b/mod.rs", "");
+        let named = |name: &str| named_file(name, dir.path());
+        assert_eq!(named("src/a/../b/mod.rs"), Path::new("src/b/mod.rs"));
+        let whole = dir.path().join("src/a/../b/mod.rs");
+        assert_eq!(named(&whole.to_string_lossy()), Path::new("src/b/mod.rs"));
+        assert_eq!(named("src/b/mod.rs"), Path::new("src/b/mod.rs"));
+        assert_eq!(named("../gone.rs"), Path::new("../gone.rs"));
     }
 
     /// Every piece of work is done once, and the results come back in order.

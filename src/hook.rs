@@ -274,6 +274,7 @@ fn after_bash(registry: &Registry, cwd: &Path) -> ExitCode {
     if std::fs::read_to_string(&state).is_ok_and(|previous| previous == rendered.text) {
         return ExitCode::SUCCESS;
     }
+    crate::git::ignore_own_folder(&project.root);
     // Without the state the hook still works; it just repeats itself.
     let saved = std::fs::create_dir_all(project.root.join(".guardian"))
         .and_then(|()| std::fs::write(&state, &rendered.text));

@@ -686,7 +686,7 @@ impl Recorder<'_> {
     }
 
     fn note(&self, target: &Target, mutant: &Mutant, verdict: &Verdict, is_reused: bool) {
-        let shown = format!("{}:{}: {}", target.path, mutant.line, describe(mutant));
+        let shown = shown(target, mutant);
         if let Some(log) = &self.log {
             let by = verdict.by.as_deref().unwrap_or("-");
             let kept = if is_reused { " (kept)" } else { "" };
@@ -733,6 +733,7 @@ fn lock(build_root: &Path) -> Result<Option<std::fs::File>, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(failed)?;
     }
+    git::ignore_own_folder(build_root);
     let file = std::fs::File::create(&path).map_err(failed)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
@@ -797,6 +798,21 @@ fn is_larger(directory: &Path, bytes: u64) -> bool {
         }
     }
     true // Too many folders to count.
+}
+
+/// A mutant as the progress names it.
+fn shown(target: &Target, mutant: &Mutant) -> String {
+    format!("{}:{}: {}", target.path, mutant.line, describe(mutant))
+}
+
+/// Tells the progress of every mutant to be tried.
+fn announce(targets: &[Target]) {
+    let mut mutants = Vec::new();
+    for target in targets {
+        mutants.extend(target.mutants.iter().map(|mutant| shown(target, mutant)));
+    }
+    assert!(mutants.iter().all(|mutant| !mutant.is_empty()));
+    progress::mutation(mutants);
 }
 
 /// The change, as `a` -> `b`, or what was taken out.

@@ -15,6 +15,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const FILE: &str = ".guardian/progress.txt";
+/// The status of a run that was stopped before its end.
+const STOPPED: &str = "INCOMPLETE";
 /// How often a line is printed while mutants run.
 const LINE_INTERVAL: Duration = Duration::from_secs(10);
 /// How often each step under way gets a line.
@@ -44,6 +46,10 @@ struct Mutation {
     /// The phase's work, in seconds of testing or in mutants; 0 when it can't be told.
     work: f64,
     work_done: f64,
+    /// When the last of it was done, from the start of the phase.
+    worked_after: Duration,
+    /// How much must be done before the time left can be told.
+    work_known: f64,
     /// A guess at the seconds that later phases take.
     later: f64,
     total: usize,
@@ -52,6 +58,8 @@ struct Mutation {
     timed_out: usize,
     no_compile: usize,
     survivors: Vec<String>,
+    /// Those with no result yet.
+    untried: Vec<String>,
     /// The tests or other pieces of this phase that are done, of how many. None when they
     /// aren't counted.
     pieces: Option<(usize, usize)>,
@@ -119,6 +127,7 @@ impl Watch {
     /// Starts watching: signals are caught from here on, and what a killed run left is stopped.
     pub fn begin(root: &Path) -> Result<Watch, String> {
         let run = crate::process::Run::begin(root)?;
+        crate::git::ignore_own_folder(root);
         let now = Instant::now();
         *state() = Some(State {
             root: Some(root.to_path_buf()),
@@ -187,8 +196,12 @@ fn interrupted(signal: i32) -> ! {
         eprintln!("guardian: stopped by signal {signal}; INCOMPLETE");
         if let Some(mutation) = &state.mutation {
             eprintln!("guardian: {}", mutation.line());
+            if !mutation.untried.is_empty() {
+                let count = mutation.untried.len();
+                eprintln!("guardian: {count} mutant(s) not tried; {FILE} lists them");
+            }
         }
-        state.write("INCOMPLETE");
+        state.write(STOPPED);
         if let Some(partial) = &state.partial {
             let text = state.partial_report(partial);
             if let Err(error) = crate::mutate::replace(&partial.path, &text) {
@@ -220,6 +233,11 @@ impl State {
             append(&mut text, format_args!("{}\n", mutation.line()));
             for survivor in &mutation.survivors {
                 append(&mut text, format_args!("survived: {survivor}\n"));
+            }
+            if status == STOPPED {
+                for mutant in &mutation.untried {
+                    append(&mut text, format_args!("not tried: {mutant}\n"));
+                }
             }
         }
         text
@@ -364,14 +382,19 @@ impl Mutation {
         line
     }
 
-    /// The time still needed, if the rest of this phase goes as fast as what is done.
+    /// The time still needed, if the rest of this phase goes as fast as what is done. It is
+    /// worked out when some work ends, and counts down until more does. None before enough is
+    /// done to tell, and once that time is over.
     fn left(&self) -> Option<Duration> {
-        if self.work <= 0.0 || self.work_done <= 0.0 {
+        if self.work <= 0.0 || self.work_done <= 0.0 || self.work_done < self.work_known {
             return None;
         }
         let rest = (self.work - self.work_done).max(0.0) / self.work_done;
         let later = Duration::from_secs_f64(self.later);
-        Some(self.phase_started.elapsed().mul_f64(rest) + later)
+        let left = self.worked_after.mul_f64(rest) + later;
+        let since = self.phase_started.elapsed();
+        let since = since.saturating_sub(self.worked_after);
+        left.checked_sub(since).filter(|left| !left.is_zero())
     }
 }
 
@@ -453,8 +476,8 @@ pub fn copies_in(folder: Option<PathBuf>) {
     change(|state| state.copies = folder);
 }
 
-/// Mutation testing starts, with this many mutants.
-pub fn mutation(total: usize) {
+/// Mutation testing starts, with these mutants, as [`result`] names each.
+pub fn mutation(mutants: Vec<String>) {
     let now = Instant::now();
     change(|state| {
         state.last_line = now;
@@ -464,13 +487,16 @@ pub fn mutation(total: usize) {
             phase_started: now,
             work: 0.0,
             work_done: 0.0,
+            worked_after: Duration::ZERO,
+            work_known: 0.0,
             later: 0.0,
-            total,
+            total: mutants.len(),
             reused: 0,
             caught: 0,
             timed_out: 0,
             no_compile: 0,
             survivors: Vec::new(),
+            untried: mutants,
             pieces: None,
             under_way: Vec::new(),
         });
@@ -485,10 +511,23 @@ pub fn phase(name: &str, work: f64) {
             mutation.phase_started = Instant::now();
             mutation.work = work;
             mutation.work_done = 0.0;
+            mutation.worked_after = Duration::ZERO;
+            mutation.work_known = 0.0;
             mutation.pieces = None;
             mutation.under_way.clear();
         }
         state.print_line();
+    });
+}
+
+/// How much of this phase's work goes on at once. Until that much is done, the first to end say
+/// nothing of how long the others beside them take.
+pub fn at_once(work: f64) {
+    assert!(work.is_finite(), "{work}");
+    change(|state| {
+        if let Some(mutation) = &mut state.mutation {
+            mutation.work_known = work;
+        }
     });
 }
 
@@ -580,6 +619,7 @@ pub fn worked(work: f64) {
     change(|state| {
         if let Some(mutation) = &mut state.mutation {
             mutation.work_done += work;
+            mutation.worked_after = mutation.phase_started.elapsed();
         }
     });
 }
@@ -595,6 +635,9 @@ pub fn result(kind: Kind, shown: &str, is_reused: bool) {
             return;
         };
         mutation.reused += usize::from(is_reused);
+        if let Some(at) = mutation.untried.iter().position(|mutant| mutant == shown) {
+            mutation.untried.remove(at);
+        }
         match kind {
             Kind::Caught => mutation.caught += 1,
             Kind::TimedOut => mutation.timed_out += 1,
@@ -616,6 +659,8 @@ mod tests {
             phase_started: now.checked_sub(Duration::from_secs(60)).unwrap_or(now),
             work: 100.0,
             work_done: 25.0,
+            worked_after: Duration::from_secs(60),
+            work_known: 0.0,
             later: 0.0,
             total,
             reused: 2,
@@ -623,6 +668,7 @@ mod tests {
             timed_out: 1,
             no_compile: 1,
             survivors: vec!["a.zig:1: `<` -> `<=`".to_owned()],
+            untried: vec!["a.zig:2: `+` -> `-`".to_owned()],
             pieces: None,
             under_way: Vec::new(),
         }
@@ -687,6 +733,41 @@ mod tests {
         );
         let left = mutation.left().expect("some work is done").as_secs();
         assert!((175..=185).contains(&left), "{left}");
+    }
+
+    /// The time left goes down between two results, is said only once every worker has had its
+    /// first, and isn't said when it is over.
+    #[test]
+    fn the_time_left_only_goes_down_until_the_next_result() {
+        let mut mutation = mutation_of(29);
+        let now = Instant::now();
+        let ago = |seconds| now.checked_sub(Duration::from_secs(seconds)).unwrap_or(now);
+        (mutation.work, mutation.work_known) = (29.0, 8.0);
+        (mutation.work_done, mutation.worked_after) = (1.0, Duration::from_secs(10));
+        mutation.phase_started = ago(80);
+        assert_eq!(mutation.left(), None, "seven workers are at their first");
+        (mutation.work_done, mutation.worked_after) = (8.0, Duration::from_secs(80));
+        let left = mutation.left().expect("each has done one").as_secs();
+        assert!(
+            (205..=210).contains(&left),
+            "{left}: 21 more, 10 seconds each"
+        );
+        mutation.phase_started = ago(140);
+        let later = mutation.left().expect("some of it is left").as_secs();
+        assert!((145..=150).contains(&later), "{later}: a minute less");
+        mutation.phase_started = ago(400);
+        assert_eq!(mutation.left(), None, "it took longer than that");
+        (mutation.work_done, mutation.worked_after) = (29.0, Duration::from_secs(400));
+        assert_eq!(mutation.left(), None, "nothing is left");
+    }
+
+    /// What a stopped run didn't try is listed; one that goes on hasn't left anything out.
+    #[test]
+    fn a_stopped_run_lists_what_it_did_not_try() {
+        let state = state_of(&["mutate"], Some(mutation_of(20)));
+        let line = "not tried: a.zig:2: `+` -> `-`\n";
+        assert!(state.text(STOPPED).contains(line));
+        assert!(!state.text("running").contains("not tried"));
     }
 
     /// A stopped run's report says so, and is never read as a pass.

@@ -450,11 +450,11 @@ fn processes_of(folder: &Path) -> Vec<String> {
 
 /// Starts mutation testing and, once there are some results, sends it this signal.
 #[cfg(unix)]
-fn stopped_by(repo: &Repo, signal: &str) -> std::process::ExitStatus {
+fn stopped_by(repo: &Repo, path: &str, signal: &str) -> std::process::ExitStatus {
     const WAITS_MAX: usize = 6_000;
     const WAIT: std::time::Duration = std::time::Duration::from_millis(20);
     let mut child = guardian_command()
-        .args(["mutate", "--workers", "1", "src/base.zig"])
+        .args(["mutate", "--workers", "1", path])
         .current_dir(&repo.path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -485,14 +485,14 @@ fn a_stopped_run_leaves_nothing_and_is_picked_up() {
         return;
     }
     let repo = layered("stopped");
-    let status = stopped_by(&repo, "TERM");
+    let status = stopped_by(&repo, "src/base.zig", "TERM");
     assert_eq!(status.code(), Some(128 + 15));
     assert_eq!(processes_of(&repo.path), [""; 0]);
     assert!(!repo.file(".guardian/mutate").exists(), "copies are left");
     let kept = std::fs::read_to_string(repo.file(".guardian/mutants.txt")).expect("results");
     assert!(kept.lines().count() > 1, "{kept}");
 
-    stopped_by(&repo, "KILL");
+    stopped_by(&repo, "src/base.zig", "KILL");
     let output = repo.guardian(&["mutate", "--workers", "2", "src/base.zig"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(processes_of(&repo.path), [""; 0]);
@@ -802,6 +802,129 @@ fn mutate_tests_rust_functions() {
     let log = std::fs::read_to_string(repo.file("app/.guardian/steps/mutate.log"));
     let log = log.expect("each result is logged");
     assert!(log.lines().all(|line| line.ends_with("(kept)")), "{log}");
+}
+
+/// A run that is stopped says which mutants it didn't try: each has a result or is listed.
+#[cfg(unix)]
+#[test]
+fn a_stopped_rust_run_lists_what_it_did_not_try() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = cargo_repo(
+        "rust-stopped",
+        "pub fn is_large(x: u32) -> bool {\n    x > 10\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn slow() {\n        \
+         std::thread::sleep(std::time::Duration::from_secs(1));\n        \
+         assert!(super::is_large(11) && !super::is_large(10));\n    }\n}\n",
+    );
+    repo.commit();
+    let status = stopped_by(&repo, "src/lib.rs", "TERM");
+    assert_eq!(status.code(), Some(128 + 15));
+    let log = std::fs::read_to_string(repo.file(".guardian/steps/mutate.log")).expect("a log");
+    let progress = std::fs::read_to_string(repo.file(".guardian/progress.txt"));
+    let progress = progress.expect("it says how far it got");
+    assert!(progress.starts_with("status: INCOMPLETE\n"), "{progress}");
+    let untried = progress
+        .lines()
+        .filter(|line| line.starts_with("not tried: src/lib.rs:"));
+    let untried = untried.count();
+    assert!(untried > 0, "{progress}");
+    assert_eq!(untried + log.lines().count(), 3, "{progress}\n{log}");
+}
+
+/// The compiler names a module that `#[path]` finds in another folder with a `..`. Its mutant
+/// that doesn't compile is still found by that name, so only that one leaves the shared build.
+#[test]
+fn a_module_in_another_folder_keeps_the_shared_build() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = cargo_repo("rust-path", "pub mod a;\n");
+    repo.write("src/a/mod.rs", "#[path = \"../b/mod.rs\"]\npub mod b;\n");
+    repo.write(
+        "src/b/mod.rs",
+        "pub fn joined(a: &str) -> String {\n    a.to_owned() + \"!\"\n}\n\n\
+         pub fn is_large(x: u32) -> bool {\n    x > 10\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn works() {\n        \
+         assert_eq!(super::joined(\"a\"), \"a!\");\n        \
+         assert!(super::is_large(11) && !super::is_large(10));\n    }\n}\n",
+    );
+    repo.commit();
+    let output = repo.guardian(&["mutate", "src/b/mod.rs"]);
+    let said = stderr(&output);
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("4 mutant(s) in one build"), "{said}");
+    assert!(said.contains(" 1 mutant(s) one by one"), "{said}");
+    let report = stdout(&output);
+    assert!(
+        report.contains("mutate src/b/mod.rs: 3 of 3 caught"),
+        "{report}"
+    );
+}
+
+/// An error that no mutant can be blamed for is shown, and costs the shared build only the file
+/// it is in, or the package when that file has no mutant.
+#[test]
+fn an_error_no_mutant_is_to_blame_for_leaves_out_little() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = Repo::new("rust-blameless");
+    repo.write("guardian.toml", "languages = [\"rust\"]\n");
+    repo.write(".gitignore", "target/\n.guardian/\n");
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\", \"strict\"]\nresolver = \"3\"\n",
+    );
+    let tested = |name: &str, body: &str| {
+        format!(
+            "\npub fn {name}(x: u32) -> bool {{\n    {body}\n}}\n\n\
+             #[cfg(test)]\nmod tests {{\n    #[test]\n    fn edges() {{\n        \
+             assert!(super::{name}(10) && !super::{name}(9));\n    }}\n}}\n"
+        )
+    };
+    for name in ["app", "strict"] {
+        let manifest = format!("[package]\nname = \"{name}\"\nedition = \"2024\"\n");
+        repo.write(&format!("{name}/Cargo.toml"), &manifest);
+    }
+    repo.write(
+        "app/src/lib.rs",
+        &format!("pub mod table;\n{}", tested("is_large", "x >= 10")),
+    );
+    // A reference to a constant can be returned, and one to what a switch gives can't.
+    let header = "pub fn header() -> &'static [u8] {\n    &[0, 7]\n}\n";
+    repo.write(
+        "app/src/table.rs",
+        &format!("{header}{}", tested("is_row", "x > 9")),
+    );
+    repo.write("strict/src/lib.rs", &tested("is_wide", "x >= 10"));
+    // The switch's own code breaks this program's rule, in a file with no mutant.
+    repo.write(
+        "strict/src/main.rs",
+        "#![deny(let_underscore_drop)]\n\nfn main() {}\n",
+    );
+    repo.commit();
+    let output = repo.guardian(&["mutate", "--workers", "2", "."]);
+    let said = stderr(&output);
+    assert!(output.status.success(), "{said}");
+    for expected in [
+        "10 mutant(s) in one build",
+        "4 mutant(s) in app/src/table.rs will be built one by one. The first error:\nerror[E0515]",
+        "3 mutant(s) in strict will be built one by one. The first error:\nerror: ",
+        "elapsed; copying the build for each worker\n",
+        " 7 mutant(s) one by one, 2 worker(s)",
+    ] {
+        assert!(said.contains(expected), "{expected}\n{said}");
+    }
+    let report = stdout(&output);
+    for expected in [
+        "mutate app/src/lib.rs: 3 of 3 caught",
+        "mutate app/src/table.rs: 3 of 4 caught",
+        "mutate strict/src/lib.rs: 3 of 3 caught",
+    ] {
+        assert!(report.contains(expected), "{expected}\n{report}");
+    }
 }
 
 /// Of what changed, a module that only tests compile isn't mutated: that would test the tests.

@@ -2,20 +2,26 @@
 //! mutant it can hold behind a switch, `crate::guardian_mutant::on(N)`, which is true only for
 //! the mutant that `VARIABLE` names. So one build tests them all, each by a run of the tests.
 //!
-//! Each mutant has a site of one of three shapes, and keeps its operands where they were, so
-//! that each is evaluated once and in its order:
+//! Each mutant has a site of one of these shapes, and each operand is evaluated once and in its
+//! order:
 //!
-//! - an operator: `a < b` becomes `(match (&(a), &(b)) { (l, r) => if on(N) { *l <= *r } else
-//!   { *l < *r } })`. Comparisons borrow their operands, as the operators do; `+` and `-` take
-//!   them by value. `a && b` keeps `b` lazy: `(match ((a), on(N)) { (l, s) => if l == s { s }
-//!   else { (b) } })` is `a && b` when `s` is false and `a || b` when it is true.
+//! - a comparison: `a < b` becomes `(if on(N) { (a) <= b } else { (a) < b })`. Both are written
+//!   whole, because the compiler converts an operand to the type of the other only where it
+//!   stands beside the operator: `bytes.get(..2) == Some(b"II")` compiles, and doesn't once
+//!   either side has a name. Only one of the two runs. The first holds no other switch, as no
+//!   other mutant is chosen when it runs, so nested sites don't double the text each time. What
+//!   it gives is a `bool`, so nothing needs the operands' temporaries after it.
+//! - `+` and `-`: `a + b` becomes `(match ((a), (b)) { (l, r) => if on(N) { l - r } else
+//!   { l + r } })`. A `match` keeps the operands' temporaries alive for the whole expression, as
+//!   the operator did; a `let` wouldn't.
+//! - `&&` and `||`, which keep `b` lazy: `(match ((a), on(N)) { (l, s) => if l == s { s } else
+//!   { (b) } })` is `a && b` when `s` is false and `a || b` when it is true.
 //! - a literal: `0` becomes `(if on(N) { 1 } else { 0 })`.
 //! - a function's body: `if on(N) { return true; }` goes first in it.
 //!
-//! A `match` keeps the operands' temporaries alive for the whole expression, as the operator
-//! did; a `let` wouldn't. Some places can't hold a switch, and their mutants are built one at a
-//! time: what the compiler works out (`const fn`, constants, statics, array lengths, enum
-//! values, const generics), patterns, and an `&&` or `||` with a `let` in it.
+//! Some places can't hold a switch, and their mutants are built one at a time: what the compiler
+//! works out (`const fn`, constants, statics, array lengths, enum values, const generics),
+//! patterns, and an `&&` or `||` with a `let` in it.
 //!
 //! With `REACH` set to a file, each switch writes its number there when it is first reached, and
 //! again with the count each time that doubles, so the tests that reach each mutant can be told
@@ -187,7 +193,8 @@ fn edits_of(text: &str, choice: &Choice<'_>) -> Vec<Edit> {
         Site::Operator { whole, .. } => {
             assert!(whole.0 < start, "the left operand comes first");
             let width = i64::try_from(whole.1 - whole.0).expect("a file is under 2^63 bytes");
-            let (before, between, after) = operator_pieces(mutant, &on);
+            let operands = (&text[whole.0..start], &text[end..whole.1]);
+            let (before, between, after) = operator_pieces(mutant, &on, operands);
             vec![
                 open(whole.0, before, width),
                 replace(between),
@@ -198,17 +205,12 @@ fn edits_of(text: &str, choice: &Choice<'_>) -> Vec<Edit> {
 }
 
 /// What goes before the left operand, between the operands in place of the operator, and
-/// after the right operand.
-fn operator_pieces(mutant: &Mutant, on: &str) -> (String, String, String) {
+/// after the right operand. `operands` are the text on each side of the operator.
+fn operator_pieces(mutant: &Mutant, on: &str, operands: (&str, &str)) -> (String, String, String) {
     let (original, replacement) = (mutant.original.as_str(), mutant.replacement.as_str());
     assert_ne!(original, replacement, "a mutant changes its operator");
     assert!(on.starts_with("crate::"), "the switch is the crate's own");
     let (l, r) = ("guardian_l", "guardian_r");
-    let chosen = |left: &str, right: &str| {
-        let mutated = format!("{left} {replacement} {right}");
-        let unchanged = format!("{left} {original} {right}");
-        format!(")) {{ ({l}, {r}) => if {on} {{ {mutated} }} else {{ {unchanged} }} }})")
-    };
     match mutant.kind {
         Kind::Logic => {
             // `&&` when the switch's value is false, `||` when it is true.
@@ -224,7 +226,15 @@ fn operator_pieces(mutant: &Mutant, on: &str) -> (String, String, String) {
                 ") } })".to_owned(),
             )
         }
-        Kind::Arithmetic => ("(match ((".to_owned(), "), (".to_owned(), chosen(l, r)),
+        Kind::Arithmetic => {
+            let chosen =
+                format!("if {on} {{ {l} {replacement} {r} }} else {{ {l} {original} {r} }}");
+            (
+                "(match ((".to_owned(),
+                "), (".to_owned(),
+                format!(")) {{ ({l}, {r}) => {chosen} }})"),
+            )
+        }
         // Comparisons. The rest are Zig's kinds, which have no site here.
         Kind::Comparison
         | Kind::Equality
@@ -237,11 +247,16 @@ fn operator_pieces(mutant: &Mutant, on: &str) -> (String, String, String) {
         | Kind::Errdefer
         | Kind::Boundary
         | Kind::RangeEnd
-        | Kind::Prong => (
-            "(match (&(".to_owned(),
-            "), &(".to_owned(),
-            chosen(&format!("*{l}"), &format!("*{r}")),
-        ),
+        | Kind::Prong => {
+            // The left operand is in brackets, as a block can't begin with `match a {} == b`. A
+            // line comment at its end has its line break before the operator.
+            let (left, right) = operands;
+            (
+                format!("(if {on} {{ ({left}) {replacement}{right} }} else {{ ("),
+                format!(") {original}"),
+                " })".to_owned(),
+            )
+        }
     }
 }
 
@@ -489,6 +504,58 @@ fn main() {
             .iter()
             .find(|choice| choice.mutant.replacement == "{}");
         assert!(empty.is_some(), "`check`'s body can be emptied");
+    }
+
+    /// A comparison compiles behind its switch wherever it did before: where one side takes the
+    /// other's type, moves a value, begins with a block or ends in a comment. What it does
+    /// besides comparing happens once, whether its mutant is chosen or not.
+    #[test]
+    fn a_comparison_keeps_its_types_and_runs_once() {
+        let text = "\
+fn next(count: &mut i32) -> i32 { *count += 2; *count }
+fn main() {
+    let mut count = 0;
+    let bytes: &[u8] = b\"II*\";
+    let name = String::from(\"ab\");
+    let bits = [
+        bytes.get(..2) == Some(b\"II\"),
+        next(&mut count) != 2,
+        name.into_bytes().len() > 2,
+        match count { 2 => 3, _ => 4 } <= 3,
+        count // twice: { \"
+            >= 2,
+        (count < 2) == bytes.is_empty(),
+    ];
+    let bits = bits.iter().fold(count, |sum, &bit| sum * 2 + i32::from(bit));
+    std::process::exit(bits);
+}
+";
+        let found = mutants::mutants("src/main.rs", text);
+        let chosen = chosen(text, &found);
+        let mut source = expand(text, &chosen).text;
+        source.push_str(&module(u32::try_from(chosen.len()).expect("few mutants")));
+        let dir = crate::testing::TempDir::new("combine-types");
+        let run = compiled(&dir, &source);
+        // `count` is 2 once `next` has run once; then a bit for each comparison.
+        let unchanged = 0b10_100_111;
+        assert_eq!(run(0), Some(unchanged));
+        let changed = |original: &str| {
+            let choice = chosen.iter().find(|one| one.mutant.original == original);
+            run(choice.expect("each comparison has a site").number)
+        };
+        assert_eq!(changed("=="), Some(unchanged ^ 0b100_000));
+        assert_eq!(changed("!="), Some(unchanged ^ 0b010_000));
+        assert_eq!(changed(">"), Some(unchanged ^ 0b001_000));
+        assert_eq!(changed("<="), Some(unchanged ^ 0b000_100));
+        assert_eq!(changed(">="), Some(unchanged ^ 0b000_010));
+        assert_eq!(
+            changed("<"),
+            Some(unchanged ^ 0b000_001),
+            "inside a comparison"
+        );
+        let last = chosen.iter().rfind(|one| one.mutant.original == "==");
+        let last = last.expect("the outer one has a site").number;
+        assert_eq!(run(last), Some(unchanged ^ 0b000_001));
     }
 
     /// A match arm's guard holds a switch, though what the arm matches can't.

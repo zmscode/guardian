@@ -227,6 +227,26 @@ fn replacement(op: &BinOp) -> Option<(&'static str, &'static str, Kind)> {
     }
 }
 
+/// The parts of `a && b && c`, last first, when one of them is a `let`.
+fn let_chain(node: &syn::ExprBinary) -> Option<Vec<&syn::Expr>> {
+    if !matches!(node.op, BinOp::And(_)) {
+        return None;
+    }
+    let mut parts = vec![&*node.right];
+    let mut first = &*node.left;
+    // syn nests a chain to the left: each turn takes its last part, until one is left.
+    while let syn::Expr::Binary(inner) = first
+        && matches!(inner.op, BinOp::And(_))
+    {
+        parts.push(&*inner.right);
+        first = &*inner.left;
+    }
+    parts.push(first);
+    assert!(parts.len() >= 2, "an operator has two sides");
+    let has_let = parts.iter().any(|part| matches!(part, syn::Expr::Let(_)));
+    has_let.then_some(parts)
+}
+
 impl<'ast> Visit<'ast> for Finder<'_> {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         self.skipping(is_test_code(&node.attrs), |finder| {
@@ -272,6 +292,13 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     fn visit_variant(&mut self, _: &'ast syn::Variant) {}
 
     fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+        // No `||` can stand beside a `let`, so such a chain's own `&&` have no mutant.
+        if let Some(parts) = let_chain(node) {
+            for part in parts.into_iter().rev() {
+                self.visit_expr(part);
+            }
+            return;
+        }
         if let Some((original, replaced, kind)) = replacement(&node.op) {
             self.add(node.op.span(), original, replaced, kind);
         }
@@ -462,6 +489,24 @@ mod tests {
         assert_eq!(count("fn f() -> u8 { const { 1 + 1 } }"), 0);
         assert_eq!(count("const fn f() -> bool { n() }"), 0);
         assert_eq!(count("async fn f() -> bool { n() }"), 0);
+    }
+
+    /// An `&&` beside a `let` can't become `||`, wherever the `let` is in the condition. What the
+    /// chain joins is mutated as ever.
+    #[test]
+    fn a_let_chain_keeps_its_ands() {
+        let of = |condition: &str| {
+            let source =
+                format!("fn f(v: Option<u8>) -> u8 {{ if {condition} {{ 3 }} else {{ 2 }} }}");
+            let found = mutants("src/lib.rs", &source);
+            let originals = found.into_iter().map(|mutant| mutant.original);
+            originals.collect::<Vec<String>>()
+        };
+        assert_eq!(of("let Some(x) = v && x > 2"), [">"]);
+        assert_eq!(of("a() && b() && let Some(_) = v && c()"), [""; 0]);
+        assert_eq!(of("(a() && b()) && let Some(_) = v"), ["&&"]);
+        assert_eq!(of("let Some(_) = v && (a() || b())"), ["||"]);
+        assert_eq!(of("a() && b() && c()"), ["&&", "&&"]);
     }
 
     /// The checks aren't mutated (tests, `const`, `assert!` arguments), nor a unary minus.

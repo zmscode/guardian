@@ -66,7 +66,7 @@ pub fn run(request: &Request<'_>) -> Result<Tested, String> {
         leave_out_test_support(build_root, &mut targets)?;
     }
     assert_eq!(packages.len(), request.targets.len());
-    progress::mutation(targets.iter().map(|target| target.mutants.len()).sum());
+    super::announce(&targets);
     let configured = configured_command(LANGUAGE, build_root)?;
     let compiler = cargo::compiler_version(build_root);
     let limits = nextest_limits(&workspace, build_root)?;
@@ -393,6 +393,9 @@ impl Engine<'_> {
         }
         let workers = workers.clamp(1, left.len());
         let mut copies = first;
+        if workers > copies.len() {
+            progress::phase("copying the build for each worker", 0.0);
+        }
         copies.extend(self.copies(1..workers)?);
         self.share_lock_file(&copies)?;
         assert_eq!(copies.len(), workers);
@@ -425,6 +428,7 @@ impl Engine<'_> {
         );
         let work = u32::try_from(jobs.len()).map_or(f64::MAX, f64::from);
         progress::phase("building and testing each mutant", work);
+        progress::at_once(u32::try_from(copies.len()).map_or(0.0, f64::from));
         let next = AtomicUsize::new(0);
         let worker = |copy: &Path| {
             let mut finished: Vec<(usize, Verdict)> = Vec::new();

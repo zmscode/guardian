@@ -66,7 +66,9 @@ usage: guardian <command> [options]
            A rule in full, with its reason and examples: `guardian explain R7`. AGENTS.md has
            them in short. Without an ID, all of them.
   agents zig|rust [--verify <path>]
-           Print the language's AGENTS.md. With --verify, check that <path> matches it.";
+           Print the language's AGENTS.md. With --verify, check that <path> matches it.
+
+guardian <command> --help prints a command's part of this, and guardian --version the version.";
 
 fn main() -> ExitCode {
     // Cargo calls guardian for the compiler in the call graph's builds.
@@ -83,7 +85,35 @@ fn main() -> ExitCode {
     }
 }
 
+/// What `USAGE` says of one command. None when it isn't there.
+fn usage_of(command: &str) -> Option<String> {
+    let mut is_inside = false;
+    let mut found = String::new();
+    for line in USAGE.lines() {
+        // A command stands two spaces in, and what is said of it further.
+        let entry = line
+            .strip_prefix("  ")
+            .filter(|rest| !rest.starts_with(' '));
+        if entry.is_some() || line.is_empty() {
+            is_inside = entry.is_some_and(|entry| entry.split(' ').next() == Some(command));
+        }
+        if is_inside {
+            found.push_str(line);
+            found.push('\n');
+        }
+    }
+    assert!(found.len() <= USAGE.len(), "it is a part of it");
+    (!found.is_empty()).then_some(found)
+}
+
 fn run(arguments: &[String]) -> Result<ExitCode, String> {
+    if let [command, flag] = arguments
+        && matches!(flag.as_str(), "--help" | "-h")
+        && let Some(usage) = usage_of(command)
+    {
+        print!("{usage}");
+        return Ok(ExitCode::SUCCESS);
+    }
     let registry = registry::load().map_err(|error| error.to_string())?;
     match arguments.split_first() {
         Some((command, rest)) if command == "lint" => lint::command(&registry, rest),
@@ -101,6 +131,10 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
         Some((command, rest)) if command == "init" => init::command(&registry, rest),
         Some((command, rest)) if command == "agents" => agents_command(&registry, rest),
         Some((command, rest)) if command == "explain" => agents::explain_command(&registry, rest),
+        Some((command, _)) if matches!(command.as_str(), "--version" | "-V") => {
+            println!("guardian {}", env!("CARGO_PKG_VERSION"));
+            Ok(ExitCode::SUCCESS)
+        }
         Some((command, _)) if !matches!(command.as_str(), "help" | "--help" | "-h") => {
             Err(format!("unknown command `{command}`\n{USAGE}"))
         }

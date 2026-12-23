@@ -118,6 +118,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     let cwd = cwd.map_err(|error| format!("working directory: {error}"))?;
     let project = Project::containing(&cwd);
     let mut report = gather_report(registry, &project)?;
+    crate::git::ignore_own_folder(&project.root);
     report.since = history::record(&project.root, &snapshot(&project, &report.items))?;
     let path = project.root.join(REPORT);
     if let Some(parent) = path.parent() {

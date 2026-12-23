@@ -22,6 +22,22 @@ pub struct ChangedLines {
     pub ranges: Vec<(usize, usize)>,
 }
 
+/// Has git leave out what is in `folder/.guardian`, in a project whose own `.gitignore` doesn't.
+/// Only what is directly in that folder is named: with `*`, a tool that reads `.gitignore` files
+/// would pass over every file of the copies in it.
+pub fn ignore_own_folder(folder: &Path) {
+    assert!(folder.is_absolute(), "threads don't choose the folder");
+    let own = folder.join(".guardian");
+    let path = own.join(".gitignore");
+    if path.exists() {
+        return;
+    }
+    let written = std::fs::create_dir_all(&own).and_then(|()| std::fs::write(&path, "/*\n"));
+    if let Err(error) = written {
+        eprintln!("guardian: {}: {error}", path.display()); // It is only untidy without.
+    }
+}
+
 /// Runs git in `root` and returns its standard output.
 pub fn run(root: &Path, arguments: &[&str]) -> Result<String, String> {
     let output = Command::new("git")

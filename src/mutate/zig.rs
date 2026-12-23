@@ -78,7 +78,7 @@ pub fn run(request: &Request<'_>, tallies: &mut [Tally]) -> Result<Tested, Strin
     let owned = narrowed(build_root, given, tallies)?;
     let targets = owned.as_slice();
     // Counted once the files that only tests use, and what can't compile, are left out.
-    progress::mutation(targets.iter().map(|target| target.mutants.len()).sum());
+    super::announce(targets);
     let saved = Saved::open(
         build_root,
         &saved::identity(&compiler_version(), &chosen.command)?,
