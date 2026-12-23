@@ -138,7 +138,7 @@ The report, the score, accepted mutants and kept results are the same as Zig's. 
 - **One build for most mutants,** each behind a switch that an environment variable picks. Each test runs alone, and a mutant only in the tests that reach it, up to the first that fails.
 - **The rest, one build each.** A mutant that can't sit behind a switch, or didn't compile there, is written into a worker's copy of the workspace, where `cargo test -p <its package>` builds it and runs the tests, doctests included.
 - **nextest's limits are kept.** In a project with a `.config/nextest.toml`, where nextest is installed, `cargo nextest run` takes the place of `cargo test` there, so doctests aren't run. Tests that a `test-group` or `threads-required` in the default profile keeps apart are kept apart in the shared build too, and mutants built by themselves then run their tests one copy at a time.
-- **Workers** are two-thirds of the cores, up to 8, or up to 32 where there are 4 GB of memory for each.
+- **Workers** are two-thirds of the cores, but no more than there are 4 GB of memory for each, and at most 32. Mutation testing runs at a low priority, so that other programs go first.
 - **Only its own package's tests** run, not those of packages that use it.
 - **The copies have no `.git`.** The unchanged tests run in one first, so a test that needs the project's own folder stops the run with a message, instead of seeming to catch every mutant.
 - **Nothing of the project's changes.** The copies start as clones of `.guardian/rust/mutate-target`, which holds one build of the tests; `GUARDIAN_BUILD_DIR` moves both. A path in a manifest that leaves the workspace is written out in full in the copy.

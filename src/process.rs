@@ -446,6 +446,13 @@ fn is_token(text: &str) -> bool {
     })
 }
 
+/// Lets everything else on the machine go first, from here on, for guardian and what it starts.
+/// Mutation testing keeps every core busy for minutes. It only asks: where the system refuses,
+/// or guardian is already lower, nothing changes.
+pub fn lower_priority() {
+    system::lower_priority();
+}
+
 /// Makes SIGHUP, SIGINT and SIGTERM be noted for [`signal`], in place of ending guardian.
 pub fn catch_signals() {
     system::catch_signals();
@@ -462,13 +469,13 @@ pub fn signal() -> Option<i32> {
 // R6 exception: a signal handler can only reach a global, and only store a number.
 static CAUGHT: AtomicI32 = AtomicI32::new(0);
 
-/// The two system calls that Rust's standard library has no safe form of. They are declared
+/// The three system calls that Rust's standard library has no safe form of. They are declared
 /// here rather than taken from a crate, since guardian agrees new dependencies first.
 #[cfg(unix)]
 #[expect(
     unsafe_code,
-    reason = "R9 exception: signal and kill have no safe form in std, and need no more than \
-     integers"
+    reason = "R9 exception: signal, kill and setpriority have no safe form in std, and need no \
+     more than integers"
 )]
 mod system {
     use super::CAUGHT;
@@ -480,11 +487,27 @@ mod system {
     const SIGTERM: i32 = 15;
     /// `SIG_IGN`: the signal was already ignored, as under `nohup`.
     const IGNORED: usize = 1;
+    /// `PRIO_PROCESS`: one process, and with 0 for its number, this one.
+    const ONE_PROCESS: i32 = 0;
+    /// As `nice` has it: 0 is what programs start with, and 19 gives way to all others.
+    const NICENESS: i32 = 10;
 
     unsafe extern "C" {
         fn signal(number: i32, handler: usize) -> usize;
         #[link_name = "kill"]
         fn send(process: i32, number: i32) -> i32;
+        fn getpriority(which: i32, who: u32) -> i32;
+        fn setpriority(which: i32, who: u32, niceness: i32) -> i32;
+    }
+
+    pub fn lower_priority() {
+        // SAFETY: takes two integers and touches no memory of ours.
+        let current = unsafe { getpriority(ONE_PROCESS, 0) };
+        if current < NICENESS {
+            // SAFETY: takes three integers and touches no memory of ours.
+            let status = unsafe { setpriority(ONE_PROCESS, 0, NICENESS) };
+            assert!(status == 0 || status == -1, "it answers nothing else");
+        }
     }
 
     /// Only stores a number: a signal handler may do little else.
@@ -529,6 +552,7 @@ mod system {
 #[cfg(not(unix))]
 mod system {
     pub fn catch_signals() {}
+    pub fn lower_priority() {}
     pub fn kill_group(_leader: u32) -> bool {
         false
     }
@@ -547,6 +571,25 @@ fn reap(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is started after the priority is lowered has the lower one too, and asking again
+    /// doesn't lower it further.
+    #[cfg(unix)]
+    #[test]
+    fn commands_inherit_the_lower_priority() {
+        let niceness = || {
+            let mut command = Command::new("sh");
+            command.args(["-c", "ps -o nice= -p $$"]);
+            let output = output(&mut command).expect("ps runs");
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            text.parse::<i32>().expect("a niceness is a number")
+        };
+        lower_priority();
+        let lowered = niceness();
+        assert!(lowered >= 10, "{lowered}");
+        lower_priority();
+        assert_eq!(niceness(), lowered);
+    }
 
     /// A command that finishes is reported with its status, and its output is in the log.
     #[test]
