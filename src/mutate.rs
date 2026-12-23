@@ -60,8 +60,10 @@ const RESULTS_LOG: &str = ".guardian/steps/mutate.log";
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Workers default to two-thirds of the cores. Each test run compiles, and the compiler uses
 /// threads of its own: on 12 cores, 8 workers ran 7.7 times faster than 1, and 12 only a little
-/// faster again. More than this many only run where there is memory for each to compile.
-const WORKERS_ANYWHERE_MAX: usize = 8;
+/// faster again. This many run at most where the machine doesn't say how much memory it has.
+const WORKERS_UNMEASURED_MAX: usize = 8;
+/// The memory for each worker to compile in: a Zig test binary was seen to take 2 to 3 GB. With
+/// less, the machine swaps, which slows the workers and everything else on it.
 const WORKER_BYTES: u64 = 4 << 30;
 /// More workers than this mostly wait for the disk.
 const WORKERS_DEFAULT_MAX: usize = 32;
@@ -407,21 +409,20 @@ fn seeds_from(seed: u32) -> [u32; 2] {
 
 pub fn default_workers() -> usize {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let wanted = cores * 2 / 3;
-    if wanted <= WORKERS_ANYWHERE_MAX {
-        return wanted.max(1);
-    }
-    workers_for(wanted, memory_bytes().unwrap_or(0))
+    workers_for((cores * 2 / 3).max(1), memory_bytes())
 }
 
-/// As many of the `wanted` workers as this much memory is enough for.
-fn workers_for(wanted: usize, memory: u64) -> usize {
+/// As many of the `wanted` workers as this much memory is enough for, and at least one.
+fn workers_for(wanted: usize, memory: Option<u64>) -> usize {
     assert!(wanted > 0, "something runs the tests");
+    let Some(memory) = memory else {
+        return wanted.min(WORKERS_UNMEASURED_MAX);
+    };
     let fitting = usize::try_from(memory / WORKER_BYTES);
     let fitting = fitting.expect("even 32 bits count this many times 4 GiB");
-    let workers = fitting.clamp(WORKERS_ANYWHERE_MAX, WORKERS_DEFAULT_MAX);
-    assert!(workers >= WORKERS_ANYWHERE_MAX);
-    workers.min(wanted)
+    let workers = fitting.clamp(1, WORKERS_DEFAULT_MAX).min(wanted);
+    assert!(workers > 0, "or nothing would run");
+    workers
 }
 
 /// The machine's memory, from Linux's `/proc/meminfo` or macOS's `sysctl`. None elsewhere.
@@ -598,6 +599,7 @@ pub fn run(
     }
     let lock = lock(build_root)?
         .ok_or_else(|| format!("another mutation run is using {}", build_root.display()))?;
+    crate::process::lower_priority();
     let home = home(language, build_root)?;
     if home.join(WORK_ROOT).is_dir() {
         stop_in_copies(&home);
@@ -1342,10 +1344,17 @@ mod tests {
 
     #[test]
     fn more_workers_need_more_memory() {
-        assert_eq!(workers_for(10, 0), 8, "a machine that doesn't say");
-        assert_eq!(workers_for(40, 48 << 30), 12);
-        assert_eq!(workers_for(40, 512 << 30), WORKERS_DEFAULT_MAX);
-        assert_eq!(workers_for(10, 512 << 30), 10);
+        assert_eq!(workers_for(10, None), 8, "a machine that doesn't say");
+        assert_eq!(workers_for(2, None), 2);
+        assert_eq!(workers_for(8, Some(16 << 30)), 4, "12 cores with 16 GB");
+        assert_eq!(
+            workers_for(8, Some(2 << 30)),
+            1,
+            "too little for one still runs one"
+        );
+        assert_eq!(workers_for(40, Some(48 << 30)), 12);
+        assert_eq!(workers_for(40, Some(512 << 30)), WORKERS_DEFAULT_MAX);
+        assert_eq!(workers_for(10, Some(512 << 30)), 10);
         assert!(memory_bytes().is_none_or(|bytes| bytes > 1 << 20));
     }
 
